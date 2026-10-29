@@ -16,16 +16,21 @@ import hermes_cli.web_routers.sessions as _rt_sessions
 import hermes_cli.web_server_sessions as _web_server_sessions
 
 
-def test_bulk_delete_sessiondb_work_runs_off_event_loop(monkeypatch):
+def test_bulk_delete_sessiondb_work_runs_off_event_loop(monkeypatch, tmp_path):
+    """The fence read runs in a worker thread, and the per-row receipt fan-out is driven
+    from the loop without holding it: each row's store work is the owner's, not ours."""
+    class _Request:
+        """The mutation helper is patched below, so nothing reads this."""
+
     loop_thread = threading.get_ident()
     db_threads: list[int] = []
     db_modes: list[bool] = []
+    forwards: list[tuple[str, dict, int]] = []
 
     class _DB:
-        def delete_sessions(self, ids, **kwargs):
+        def get_session(self, sid):
             db_threads.append(threading.get_ident())
-            assert ids == ["one", "two"]
-            return 2
+            return {"runtime_revision": 7, "runtime_generation": 2}
 
         def close(self):
             db_threads.append(threading.get_ident())
@@ -35,18 +40,33 @@ def test_bulk_delete_sessiondb_work_runs_off_event_loop(monkeypatch):
         db_modes.append(read_only)
         return _DB()
 
+    async def _mutate(request, profile, sid, **kwargs):
+        forwards.append((sid, kwargs, threading.get_ident()))
+        return {"deleted_ids": [sid]}
+
     monkeypatch.setattr(_web_server_sessions, "_open_session_db_for_profile", _open_db)
+    monkeypatch.setattr(_web_server_sessions, "_mutate_session_request", _mutate)
+    monkeypatch.setattr(_rt_sessions, "_session_files_dir", lambda _profile: tmp_path)
+    monkeypatch.setattr(
+        "hermes_state.SessionDB._remove_session_files", staticmethod(lambda *_a: None))
 
     result = asyncio.run(
         _rt_sessions.bulk_delete_sessions_endpoint(
-            _web_models.BulkDeleteSessions(ids=["one", "two"])
+            _web_models.BulkDeleteSessions(ids=["one", "two"]), _Request()
         )
     )
 
     assert result == {"ok": True, "deleted": 2, "skipped_active": []}
-    assert db_modes == [False]
+    assert db_modes == [True]
     assert db_threads
     assert all(thread_id != loop_thread for thread_id in db_threads)
+    assert [sid for sid, _kwargs, _tid in forwards] == ["one", "two"]
+    assert all(
+        (kwargs["expected_revision"], kwargs["expected_generation"]) == (7, 2)
+        and kwargs["operation"] == "delete" and kwargs["payload"] == {}
+        for _sid, kwargs, _tid in forwards
+    )
+    assert len({kwargs["request_id"] for _sid, kwargs, _tid in forwards}) == 2
 
 
 class _ReadDB:

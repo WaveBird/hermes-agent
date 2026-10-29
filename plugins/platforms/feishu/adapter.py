@@ -81,6 +81,34 @@ globals().update({name: None for _, names in _LARK_SDK_IMPORTS for name in names
 FEISHU_AVAILABLE = False
 _lark_import_lock = threading.Lock()
 
+# CardKit (streaming cards) is optional: an older lark-oapi without cardkit.v1
+# disables native typewriter streaming only, never the whole adapter.
+_CARDKIT_SDK_IMPORTS = (
+    ("lark_oapi.api.cardkit.v1", (
+        "CreateCardRequest", "CreateCardRequestBody",
+        "ContentCardElementRequest", "ContentCardElementRequestBody",
+        "SettingsCardRequest", "SettingsCardRequestBody",
+    )),
+)
+globals().update({name: None for _, names in _CARDKIT_SDK_IMPORTS for name in names})
+FEISHU_CARDKIT_AVAILABLE = False
+
+_STREAMING_CARD_ELEMENT_ID = "streaming_md_1"
+_STREAMING_CARD_PRINT_FREQUENCY_MS = 50
+_STREAMING_CARD_PRINT_STEP = 2
+_STREAMING_CARD_PRINT_STRATEGY = "fast"
+
+
+@dataclass
+class _FeishuStreamingCard:
+    """Tracks one CardKit streaming card: the entity id, its text element and the message carrying it."""
+
+    card_id: str
+    element_id: str
+    message_id: str
+    sequence: int = 1  # strictly increasing across every card operation
+
+
 FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
 FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
 
@@ -146,6 +174,12 @@ _MAX_TEXT_INJECT_BYTES = 100 * 1024
 _FEISHU_CONNECT_ATTEMPTS = 3
 _FEISHU_SEND_ATTEMPTS = 3
 _FEISHU_APP_LOCK_SCOPE = "feishu-app-id"
+# Feishu 234037 = the requested file exceeds the single-request download limit
+# (~25 MB). The API still honours ``Range: bytes=start-end`` for those files, so
+# the adapter falls back to a chunked download instead of failing outright.
+_FEISHU_FILE_SIZE_EXCEEDED_CODE = 234037
+# Chunk size for Range-based downloads — 10 MB per request.
+_FEISHU_CHUNK_DOWNLOAD_SIZE = 10 * 1024 * 1024
 _DEFAULT_TEXT_BATCH_DELAY_SECONDS = 0.6
 _DEFAULT_TEXT_BATCH_MAX_MESSAGES = 8
 _DEFAULT_TEXT_BATCH_MAX_CHARS = 4000
@@ -1202,6 +1236,18 @@ def _load_lark_oapi() -> bool:
                 module = importlib.import_module(module_name)
                 bound.update({name: getattr(module, name) for name in names})
             bound["FeishuWSClient"] = importlib.import_module("lark_oapi.ws").Client
+            # CardKit is a separate optional module: a missing cardkit.v1 must not
+            # fail the adapter, only streaming cards.
+            try:
+                cardkit: dict[str, Any] = {}
+                for module_name, names in _CARDKIT_SDK_IMPORTS:
+                    module = importlib.import_module(module_name)
+                    cardkit.update({name: getattr(module, name) for name in names})
+            except (ImportError, AttributeError):
+                cardkit = {}
+            else:
+                cardkit["FEISHU_CARDKIT_AVAILABLE"] = True
+            bound.update(cardkit)
         except (ImportError, AttributeError):
             return False
         bound["FEISHU_AVAILABLE"] = True
@@ -1302,6 +1348,8 @@ class FeishuAdapter(BasePlatformAdapter):
         self._settings = self._load_settings(config.extra or {})
         self._apply_settings(self._settings)
         self._client: Optional[Any] = None
+        # CardKit streaming cards: message_id -> card state (only while streaming)
+        self._streaming_cards: dict[str, _FeishuStreamingCard] = {}
         # Adapter-owned pool for blocking SDK calls, recreated on demand: a torn-down default
         # executor can no longer wedge sends with "Executor shutdown has been called".
         # See issue #10849.
@@ -1492,6 +1540,32 @@ class FeishuAdapter(BasePlatformAdapter):
         except TypeError:
             executor.shutdown(wait=False)
 
+
+    def _inject_module_client(self) -> None:
+        """Inject the lark client into feishu tool modules.
+
+        Makes the client available to feishu_doc_tool and feishu_drive_tool
+        via their module-level ``set_module_client()`` so that feishu tools
+        work in the main gateway agent, not just in the comment-agent context.
+        """
+        try:
+            from tools.feishu_doc_tool import set_module_client as set_doc
+            from tools.feishu_drive_tool import set_module_client as set_drive
+            set_doc(self._client)
+            set_drive(self._client)
+        except Exception:
+            pass
+
+    def _release_module_client(self) -> None:
+        """Release the module-level lark client on disconnect."""
+        try:
+            from tools.feishu_doc_tool import set_module_client as set_doc
+            from tools.feishu_drive_tool import set_module_client as set_drive
+            set_doc(None)
+            set_drive(None)
+        except Exception:
+            pass
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
         self._sdk_executor_closing = False  # re-arm the SDK executor after a prior disconnect
@@ -1546,6 +1620,7 @@ class FeishuAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         """Disconnect from Feishu/Lark."""
+        self._release_module_client()
         self._running = False
         if self._ws_supervisor is not None:
             self._ws_supervisor.cancel()
@@ -1658,6 +1733,22 @@ class FeishuAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
+        # A streaming preview (expect_edits) becomes a CardKit streaming card so
+        # the consumer's periodic edits render with the native typewriter effect.
+        # Any failure falls through to the regular text/post send below.
+        if (metadata or {}).get("expect_edits") and self.streaming_cards_enabled:
+            card_text = self.format_message(content)
+            if len(card_text) <= self.MAX_MESSAGE_LENGTH:
+                card_result = await self.send_streaming_card(
+                    chat_id, card_text, reply_to=reply_to, metadata=metadata,
+                )
+                if card_result.success:
+                    return card_result
+                logger.warning(
+                    "[Feishu] Streaming card send failed (%s); falling back to a text message",
+                    card_result.error,
+                )
+
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         # Decide markdown-vs-text once for the whole message: a chunk of a long
@@ -1710,6 +1801,15 @@ class FeishuAdapter(BasePlatformAdapter):
 
         content = self.format_message(content)
 
+        # An edit of a live streaming card goes through CardKit; ``finalize``
+        # disables streaming mode so the card becomes a regular message.
+        sc = self._streaming_cards.get(message_id)
+        if sc is not None:
+            result = await self._update_streaming_card_content(sc, content)
+            if finalize:
+                await self.stop_streaming_card(message_id)
+            return result
+
         async def _update(msg_type: str, payload: str) -> SendResult:
             body = self._build_update_message_body(msg_type=msg_type, content=payload)
             request = self._build_update_message_request(message_id=message_id, request_body=body)
@@ -1730,6 +1830,165 @@ class FeishuAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, exc, exc_info=True)
             return SendResult(success=False, error=str(exc))
+
+    # ------------------------------------------------------------------
+    # CardKit streaming cards (native typewriter effect)
+    # ------------------------------------------------------------------
+
+    @property
+    def streaming_cards_enabled(self) -> bool:
+        """True when the CardKit streaming API can be used right now."""
+        return bool(FEISHU_CARDKIT_AVAILABLE and self._client)
+
+    async def send_streaming_card(
+        self,
+        chat_id: str,
+        content: str = "",
+        *,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Create a card entity with streaming mode and send it as a message.
+
+        The returned ``message_id`` is what later ``edit_message`` calls need —
+        those route through the CardKit element-content API (which renders the
+        delta with a typewriter effect) until ``stop_streaming_card`` finalizes it.
+        """
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        if not FEISHU_CARDKIT_AVAILABLE:
+            return SendResult(success=False, error="CardKit SDK not available")
+        try:
+            card_json = self._build_streaming_card_json(content)
+            create_body = (
+                CreateCardRequestBody.builder()
+                .type("card_json")
+                .data(json.dumps(card_json, ensure_ascii=False))
+                .build()
+            )
+            create_req = CreateCardRequest.builder().request_body(create_body).build()
+            create_resp = await asyncio.to_thread(self._client.cardkit.v1.card.create, create_req)
+            if not create_resp or create_resp.code != 0:
+                err_msg = getattr(create_resp, "msg", "unknown error") if create_resp else "no response"
+                logger.warning(
+                    "[Feishu] CardKit card.create failed: code=%s msg=%s",
+                    getattr(create_resp, "code", "?"), err_msg,
+                )
+                return SendResult(success=False, error=f"CardKit create failed: {err_msg}")
+
+            card_id = create_resp.data.card_id
+            card_content = json.dumps({"type": "card", "data": {"card_id": card_id}}, ensure_ascii=False)
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id,
+                msg_type="interactive",
+                payload=card_content,
+                reply_to=reply_to,
+                metadata=metadata,
+            )
+            result = self._finalize_send_result(response, "send streaming card failed")
+            if not result.success:
+                return result
+
+            self._streaming_cards[result.message_id] = _FeishuStreamingCard(
+                card_id=card_id,
+                element_id=_STREAMING_CARD_ELEMENT_ID,
+                message_id=result.message_id,
+                sequence=1,
+            )
+            logger.debug("[Feishu] Streaming card %s linked to message %s", card_id, result.message_id)
+            return result
+        except Exception as exc:
+            logger.error("[Feishu] send_streaming_card error: %s", exc, exc_info=True)
+            return SendResult(success=False, error=str(exc))
+
+    async def _update_streaming_card_content(
+        self, sc: _FeishuStreamingCard, content: str,
+    ) -> SendResult:
+        """Push *content* (the full accumulated text) to the card's text element."""
+        try:
+            sc.sequence += 1
+            body = (
+                ContentCardElementRequestBody.builder()
+                .uuid(str(uuid.uuid4()))
+                .sequence(sc.sequence)
+                .content(content)
+                .build()
+            )
+            req = (
+                ContentCardElementRequest.builder()
+                .card_id(sc.card_id)
+                .element_id(sc.element_id)
+                .request_body(body)
+                .build()
+            )
+            resp = await asyncio.to_thread(self._client.cardkit.v1.card_element.content, req)
+            if resp and resp.code == 0:
+                return SendResult(success=True, message_id=sc.message_id)
+            err_msg = getattr(resp, "msg", "unknown") if resp else "no response"
+            logger.warning(
+                "[Feishu] Streaming card content update failed: code=%s msg=%s",
+                getattr(resp, "code", "?"), err_msg,
+            )
+            return SendResult(success=False, error=f"streaming update failed: {err_msg}")
+        except Exception as exc:
+            logger.error("[Feishu] _update_streaming_card_content error: %s", exc, exc_info=True)
+            return SendResult(success=False, error=str(exc))
+
+    async def stop_streaming_card(self, message_id: str) -> bool:
+        """Disable streaming mode on a card and drop its tracking state."""
+        sc = self._streaming_cards.get(message_id)
+        if sc is None:
+            return True
+        if not self._client:
+            return False
+        try:
+            sc.sequence += 1
+            settings_json = json.dumps({"config": {"streaming_mode": False}}, ensure_ascii=False)
+            body = (
+                SettingsCardRequestBody.builder()
+                .settings(settings_json)
+                .sequence(sc.sequence)
+                .build()
+            )
+            req = SettingsCardRequest.builder().card_id(sc.card_id).request_body(body).build()
+            resp = await asyncio.to_thread(self._client.cardkit.v1.card.settings, req)
+            if resp and resp.code == 0:
+                self._streaming_cards.pop(message_id, None)
+                logger.debug("[Feishu] Stopped streaming card %s", sc.card_id)
+                return True
+            logger.warning(
+                "[Feishu] Failed to stop streaming card %s: code=%s msg=%s",
+                sc.card_id, getattr(resp, "code", "?"), getattr(resp, "msg", "?"),
+            )
+            return False
+        except Exception as exc:
+            logger.error("[Feishu] stop_streaming_card error: %s", exc, exc_info=True)
+            return False
+
+    @staticmethod
+    def _build_streaming_card_json(initial_content: str = "") -> dict:
+        """Card JSON 2.0 with streaming mode enabled and one markdown element."""
+        return {
+            "schema": "2.0",
+            "config": {
+                "streaming_mode": True,
+                "summary": {"content": ""},
+                "streaming_config": {
+                    "print_frequency_ms": {"default": _STREAMING_CARD_PRINT_FREQUENCY_MS},
+                    "print_step": {"default": _STREAMING_CARD_PRINT_STEP},
+                    "print_strategy": _STREAMING_CARD_PRINT_STRATEGY,
+                },
+            },
+            "body": {
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": initial_content,
+                        "element_id": _STREAMING_CARD_ELEMENT_ID,
+                    }
+                ],
+            },
+        }
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (used by stream-consumer preview cleanup)."""
@@ -1785,6 +2044,12 @@ class FeishuAdapter(BasePlatformAdapter):
                              {"hermes_action": self._EA_CARD_ACTIONS[choice], "approval_id": approval_id})
                 for label, choice, style in prompt.actions]
             card = _card(f"⚠️ {t('gateway.exec_approval.header')}", "orange", prompt.text, actions=actions)
+            source_tag = (prompt.source_tag or "").strip()
+            if source_tag:
+                # Say which tool asked (e.g. SSH·gz) so a shared chat can tell prompts apart.
+                card["header"]["title"]["content"] = (
+                    f"⚠️ {t('gateway.exec_approval.header')} · {source_tag}"
+                )
             return await self._send_interactive_card(
                 prompt.chat_id, card, prompt.metadata, "send_exec_approval failed",
                 state_map=self._approval_state, state_id=approval_id, session_key=prompt.session_key,
@@ -3167,10 +3432,23 @@ class FeishuAdapter(BasePlatformAdapter):
                     message_id=message_id, file_key=file_key, resource_type=request_type,
                 )
                 if not response or not response.success():
+                    code = getattr(response, "code", None)
+                    if code == _FEISHU_FILE_SIZE_EXCEEDED_CODE:
+                        logger.info(
+                            "[Feishu] File %s exceeds single-request download limit (code %s), "
+                            "falling back to chunked Range download",
+                            file_key, code,
+                        )
+                        chunked = await self._download_feishu_resource_chunked(
+                            message_id=message_id, file_key=file_key,
+                            resource_type=request_type, fallback_filename=fallback_filename,
+                        )
+                        if chunked[0]:
+                            return chunked
                     logger.debug(
                         "[Feishu] Resource download failed for %s/%s via type=%s: %s %s",
                         message_id, file_key, request_type,
-                        getattr(response, "code", "unknown"), getattr(response, "msg", "request failed"),
+                        code, getattr(response, "msg", "request failed"),
                     )
                     continue
                 raw_bytes = self._read_binary_response(response)
@@ -3206,6 +3484,81 @@ class FeishuAdapter(BasePlatformAdapter):
         return "", ""
 
     # --- Static helpers — extension / media-type guessing ---
+    async def _download_feishu_resource_chunked(
+        self, *, message_id: str, file_key: str, resource_type: str, fallback_filename: str,
+    ) -> tuple[str, str]:
+        """Download a large file via HTTP Range requests.
+
+        Called as a fallback when the single-request download fails with
+        Feishu error 234037 (file size exceeds limit).
+        """
+        chunk_size = _FEISHU_CHUNK_DOWNLOAD_SIZE
+        chunks: list[bytes] = []
+        total_size: int | None = None
+        content_type = ""
+        response_filename = ""
+
+        offset = 0
+        while True:
+            end = offset + chunk_size - 1
+            if total_size is not None:
+                end = min(end, total_size - 1)
+            request = self._build_message_resource_request(
+                message_id=message_id, file_key=file_key, resource_type=resource_type,
+            )
+            request.headers["Range"] = f"bytes={offset}-{end}"
+            response = await self._run_blocking(self._client.im.v1.message_resource.get, request)
+            if not response or not response.success():
+                logger.warning(
+                    "[Feishu] Chunked download failed at offset %d for %s: %s %s",
+                    offset, file_key,
+                    getattr(response, "code", "unknown"), getattr(response, "msg", "request failed"),
+                )
+                return "", ""
+            raw = self._read_binary_response(response)
+            if not raw:
+                logger.warning("[Feishu] Chunked download returned empty data at offset %d for %s", offset, file_key)
+                return "", ""
+            if offset == 0:
+                content_type = self._get_response_header(response, "Content-Type")
+                response_filename = getattr(response, "file_name", None) or ""
+                content_range = self._get_response_header(response, "Content-Range")
+                if content_range and "/" in content_range:
+                    try:
+                        total_size = int(content_range.rsplit("/", 1)[1])
+                    except (ValueError, IndexError):
+                        pass
+            chunks.append(raw)
+            offset += len(raw)
+            if total_size is not None and offset >= total_size:
+                break
+            if len(raw) < chunk_size:
+                break
+
+        raw_bytes = b"".join(chunks)
+        if not raw_bytes:
+            return "", ""
+        filename = response_filename or fallback_filename or f"{resource_type}_{file_key}"
+        media_type = self._normalize_media_type(content_type, default=self._guess_media_type_from_filename(filename))
+        if media_type.startswith("image/"):
+            ext = self._guess_extension(filename, content_type, ".jpg", allowed=_IMAGE_EXTENSIONS)
+            cached_path = await cache_image_from_bytes_async(raw_bytes, ext=ext)
+            return cached_path, media_type or self._default_image_media_type(ext)
+        if resource_type == "audio" or media_type.startswith("audio/"):
+            ext = self._guess_extension(filename, content_type, ".ogg", allowed=_AUDIO_EXTENSIONS)
+            cached_path = await cache_audio_from_bytes_async(raw_bytes, ext=ext)
+            return cached_path, (media_type or f"audio/{ext.lstrip('.') or 'ogg'}")
+        if media_type.startswith("video/"):
+            if not Path(filename).suffix:
+                filename = f"{filename}.mp4"
+            cached_path = await cache_document_from_bytes_async(raw_bytes, filename)
+            return cached_path, media_type
+        if not Path(filename).suffix and media_type in _DOCUMENT_MIME_TO_EXT:
+            filename = f"{filename}{_DOCUMENT_MIME_TO_EXT[media_type]}"
+        cached_path = await cache_document_from_bytes_async(raw_bytes, filename)
+        return cached_path, (media_type or self._guess_document_media_type(filename))
+
+
     @staticmethod
     def _read_binary_response(response: Any) -> bytes:
         file_obj = getattr(response, "file", None)
@@ -3945,6 +4298,7 @@ class FeishuAdapter(BasePlatformAdapter):
         """Build the lark client + event dispatcher for this adapter's domain; returns the SDK domain."""
         domain = _sdk_domain(self._domain_name)
         self._client = self._build_lark_client(domain)
+        self._inject_module_client()
         self._event_handler = self._build_event_handler()
         if self._event_handler is None:
             raise RuntimeError("failed to build Feishu event handler")

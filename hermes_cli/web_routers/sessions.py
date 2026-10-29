@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -463,30 +464,92 @@ async def search_sessions(
         return await asyncio.to_thread(_with_db, profile, _search, read_only=True)
 
 
-@manage_router.post("/api/sessions/bulk-delete")
-async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
-    """Delete every session in ``body.ids`` in one transaction (POST: many
-    clients refuse a DELETE body).
+# Refusals that mean "kept, because the store still has an owner for this row" rather than
+# "this row could not be deleted": a running/unknown turn, or a held compression lock. The
+# UI keeps these rows listed and says so; every other refusal is reported as a failure.
+_BULK_SKIP_REFUSALS = frozenset({'session_busy', 'unknown_execution'})
 
-    Per :meth:`SessionDB.delete_sessions`: unknown ids are skipped (``deleted``
-    reports what really happened), children are orphaned, active/archived rows
-    ARE deleted (hand-picked), on-disk cleanup is left to the next prune.
+
+@manage_router.post("/api/sessions/bulk-delete")
+async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions, request: Request):
+    """Delete every session in ``body.ids``, one owner receipt per row.
+
+    A single store-level write here can only be *maintenance*, and every profile
+    that is actually in use runs its own gateway, which owns that store — so the
+    exclusive reservation could never win and every hand-picked delete answered
+    409 (the class #138915 named; users saw it as "delete failed"). Fan out over
+    the canonical per-session delete receipt instead, the same verb the
+    single-row DELETE uses, so each row is revision-fenced, idle-guarded,
+    chain-expanded, retired with its routing, and refused on its own instead of
+    failing the whole selection.
+
+    Semantics kept from :meth:`SessionDB.delete_sessions`: unknown and
+    already-absent ids are skipped (``deleted`` reports what really happened),
+    children are orphaned, active/archived rows ARE deleted (hand-picked), and
+    on-disk artifacts are scrubbed per deleted row (authored in the single-row
+    path, formerly left to the next prune).
 
     Compression chains are deleted whole: the sessions list shows one row per
     logical conversation carrying the chain *tip's* id, so deleting only that
     row would leave the root to resurface as the previous chain link on the
     next reload (#57543). ``deleted`` still counts the selected rows, not the
     expanded chain links.
+
+    Rows a live turn (or an unknown outcome) still owns come back in
+    ``skipped_active`` — the UI keeps them listed. Any other refusal comes back
+    in ``failed`` with the owner's own reason, so a client never optimistically
+    drops a row the store still holds.
     """
-    # Hard cap so a runaway selection can't lock the writer for long.
+    # Hard cap so a runaway selection can't hold the owner for long.
     if len(body.ids) > 500:
         raise HTTPException(status_code=400, detail="ids must contain at most 500 entries")
     profile = destructive_profile(body.profile, "POST /api/sessions/bulk-delete")
+    from hermes_cli.web_server_sessions import _mutate_session_request
+    from hermes_state import SessionDB
+
+    ids = list(dict.fromkeys(str(sid) for sid in body.ids))
+
+    def _revisions(db):
+        # Deleting is fenced on both counters, exactly like the single-row DELETE: the
+        # client-side path reads them from /mutation-snapshot, so read the same pair here.
+        rows = {sid: db.get_session(sid) for sid in ids}
+        return {sid: (None if row is None else (row["runtime_revision"], row["runtime_generation"]))
+                for sid, row in rows.items()}
+
+    revisions = await asyncio.to_thread(_with_db, profile, _revisions, read_only=True)
+    batch_request_id = uuid.uuid4().hex
+    deleted = 0
     skipped: list[str] = []  # rows a live turn/compression still owns; the UI must keep them listed
-    deleted = await asyncio.to_thread(_with_db, profile, lambda db: db.delete_sessions(
-        body.ids, exclude_active_write_guards=True, skipped_ids=skipped,
-        include_compression_chain=True), read_only=False)
-    return {"ok": True, "deleted": deleted, "skipped_active": skipped}
+    failed: list[dict] = []
+    retired: list[str] = []
+    for sid in ids:
+        fence = revisions.get(sid)
+        if fence is None:
+            continue  # unknown or already gone: skipped, never counted
+        revision, generation = fence
+        try:
+            result = await _mutate_session_request(
+                request, profile, sid, request_id=f"{batch_request_id}:{sid}",
+                expected_revision=revision, expected_generation=generation,
+                operation="delete", payload={})
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue  # deleted by another client between the read and the write
+            if exc.status_code == 409 and exc.detail in _BULK_SKIP_REFUSALS:
+                skipped.append(sid)
+                continue
+            failed.append({"id": sid, "reason": str(exc.detail)})
+            continue
+        deleted += 1
+        retired.extend(result.get("deleted_ids") or [sid])
+    if retired:
+        sessions_dir = _session_files_dir(profile)
+        for sid in retired:
+            await asyncio.to_thread(SessionDB._remove_session_files, sessions_dir, str(sid))
+    response = {"ok": not failed, "deleted": deleted, "skipped_active": skipped}
+    if failed:
+        response["failed"] = failed
+    return response
 
 
 @manage_router.post("/api/sessions/import")

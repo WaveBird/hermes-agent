@@ -8,6 +8,8 @@ TIM 消息体：build_image_msg_body() → TIMImageElem，build_file_msg_body() 
 
 from __future__ import annotations
 
+import asyncio
+
 import hashlib
 import hmac
 import logging
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 UPLOAD_INFO_PATH = "/api/resource/genUploadInfo"
 DEFAULT_API_DOMAIN = "yuanbao.tencent.com"
-DEFAULT_MAX_SIZE_MB = 50
+DEFAULT_MAX_SIZE_MB = 100
 
 # MIME → image_format 数字（TIM 协议字段）
 _MIME_TO_IMAGE_FORMAT: dict[str, int] = {
@@ -247,7 +249,7 @@ async def get_cos_credentials(
 async def upload_to_cos(
     file_bytes: bytes, filename: str, content_type: str, credentials: dict, bucket: str, region: str,
 ) -> dict:
-    """用临时凭证（get_cos_credentials() 返回的 dict）HMAC-SHA1 签名，httpx PUT 上传到 COS（走全球加速域名）。
+    """用临时凭证（get_cos_credentials() 返回的 dict）HMAC-SHA1 签名，httpx PUT 上传到 COS（标准域名，失败重试 3 次）。
 
     Returns {url, uuid (内容 MD5), size, width?, height? (仅图片)}
     Raises httpx.HTTPStatusError（COS 非 2xx）/ RuntimeError（credentials 字段缺失）
@@ -261,7 +263,7 @@ async def upload_to_cos(
         raise RuntimeError(
             f"COS credentials 不完整: secretId={bool(secret_id)}, secretKey={bool(secret_key)}, location={bool(cos_key)}"
         )
-    cos_host = f"{bucket}.cos.accelerate.myqcloud.com"
+    cos_host = f"{bucket}.cos.{region}.myqcloud.com"
     encoded_key = urllib.parse.quote(cos_key, safe="/").lstrip("/")
     cos_url = f"https://{cos_host}/{encoded_key}"
     if not content_type or content_type == "application/octet-stream":
@@ -277,9 +279,21 @@ async def upload_to_cos(
     )
     put_headers = {"Authorization": authorization, "Content-Type": content_type, "x-cos-security-token": session_token}
     logger.info("COS PUT: bucket=%s region=%s key=%s size=%d mime=%s", bucket, region, cos_key, file_size, content_type)
+    last_exc: Exception | None = None
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.put(cos_url, content=file_bytes, headers=put_headers)
-        resp.raise_for_status()
+        for _attempt in range(3):
+            try:
+                resp = await client.put(cos_url, content=file_bytes, headers=put_headers)
+                resp.raise_for_status()
+                last_exc = None
+                break
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                last_exc = exc
+                logger.warning("COS PUT attempt %d failed: %s", _attempt + 1, exc)
+                if _attempt < 2:
+                    await asyncio.sleep(1)
+    if last_exc:
+        raise last_exc
     result: dict[str, Any] = {"url": credentials.get("resourceUrl", "") or cos_url, "uuid": md5_hex(file_bytes), "size": file_size}
     if content_type.startswith("image/"):
         result.update(parse_image_size(file_bytes) or {})

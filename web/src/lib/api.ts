@@ -514,7 +514,14 @@ export const api = {
       },
     ),
   bulkDeleteSessions: (ids: string[], profile = getManagementProfile()) =>
-    fetchJSON<{ ok: boolean; deleted: number; skipped_active?: string[] }>("/api/sessions/bulk-delete", {
+    fetchJSON<{
+      ok: boolean;
+      deleted: number;
+      skipped_active?: string[];
+      // Rows the owner refused for a reason other than a running turn; they were
+      // NOT deleted, so the caller must keep them listed.
+      failed?: Array<{ id: string; reason: string }>;
+    }>("/api/sessions/bulk-delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ids, profile: profile || undefined }),

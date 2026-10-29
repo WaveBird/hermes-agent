@@ -804,7 +804,19 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             self._fallback_prefix = ""
         return False
 
+    @property
+    def _uses_streaming_card(self) -> bool:
+        """True when the adapter renders edits as a server-side streaming card.
+
+        Feishu CardKit takes the full accumulated text on every update and
+        diffs it server-side, so chunked overflow splitting would kill the
+        active card and create a new one per chunk.
+        """
+        return getattr(self.adapter, "streaming_cards_enabled", False) is True
+
     def _overflows(self) -> bool:
+        if self._uses_streaming_card:
+            return False
         return self._len_fn(self._accumulated) > self._safe_limit
 
     def _first_send_overflows(self) -> bool:
@@ -837,7 +849,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 display_text = self._compose_frame_content()
                 if display_text and self.cfg.cursor:
                     display_text += self.cfg.cursor
-            else:
+            elif not self._uses_streaming_card:
                 display_text += self.cfg.cursor
 
         # A got_done FRESH send via the draft transport already carries finalize=True,

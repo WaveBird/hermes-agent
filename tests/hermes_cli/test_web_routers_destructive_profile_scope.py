@@ -93,6 +93,11 @@ def client(monkeypatch, homes):
 class _StubDB:
     """Just enough session store for the delete/prune bodies; records nothing itself."""
 
+    def get_session(self, _sid):
+        # The bulk route only fans out over rows it can see; an unknown id keeps this
+        # test on the profile-resolution path it is about.
+        return None
+
     def delete_sessions(self, ids, **_kwargs):
         return len(ids)
 

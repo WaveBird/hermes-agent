@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const apiMocks = vi.hoisted(() => ({
   getSessions: vi.fn(),
   getSessionMessages: vi.fn(),
+  getSessionDetail: vi.fn(),
   getEmptySessionsCount: vi.fn(),
   getStatus: vi.fn(),
   searchSessions: vi.fn(),
@@ -29,6 +30,17 @@ vi.mock("@/lib/api", () => ({
   getManagementProfile: vi.fn(() => ""),
 }));
 vi.mock("@/components/PlatformsCard", () => ({ PlatformsCard: () => null }));
+// Toasts are asserted by text; the real hook renders through a portal the test
+// tree does not own, so capture the calls instead.
+const toastCalls = vi.hoisted(() => [] as Array<[string, string]>);
+vi.mock("@nous-research/ui/hooks/use-toast", () => ({
+  useToast: () => ({
+    toast: () => {},
+    showToast: (message: string, kind: string) => {
+      toastCalls.push([message, kind]);
+    },
+  }),
+}));
 // Passthrough so transcript assertions can see exactly what text the
 // Markdown path would put in the DOM (React escapes it, like production).
 vi.mock("@/components/Markdown", () => ({
@@ -56,7 +68,10 @@ function click(el: Element | null) {
 
 const button = (label: string) => document.querySelector(`button[aria-label="${label}"]`);
 
-async function renderSessionsPage(rows: Record<string, unknown>[]) {
+async function renderSessionsPage(
+  rows: Record<string, unknown>[],
+  { path }: { path?: string } = {},
+) {
   // Page list uses limit 20; the overview tab's recent-cards fetch uses 50 —
   // keep the overview empty so the list view (with row actions) renders.
   apiMocks.getSessions.mockImplementation(async (limit: number) => ({
@@ -79,7 +94,7 @@ async function renderSessionsPage(rows: Record<string, unknown>[]) {
   await act(async () =>
     root.render(
       <I18nProvider>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={path ? [path] : undefined}>
           <SystemActionsProvider>
             <ProfileProvider>
               <PageHeaderProvider pluginTabs={[]}>
@@ -114,6 +129,7 @@ beforeEach(() => {
   vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
   vi.stubGlobal("matchMedia", () => ({ addEventListener() {}, matches: false, media: "", removeEventListener() {} }));
   sessionStorage.clear();
+  toastCalls.length = 0;
 });
 
 afterEach(async () => {
@@ -314,5 +330,145 @@ describe("SessionsPage header slots across navigation", () => {
 
     expect(header()).toContain("Next action");
     expect(header()).not.toContain("Prune old sessions");
+  });
+});
+
+describe("chat rail deep link (#49077)", () => {
+  const linkedRow = {
+    id: "sid-linked",
+    profile: "default",
+    source: "cron",
+    model: null,
+    title: "Linked from chat",
+    started_at: 1,
+    ended_at: null,
+    last_active: 1,
+    is_active: false,
+    message_count: 1,
+    tool_call_count: 0,
+    input_tokens: 1,
+    output_tokens: 1,
+    preview: "linked",
+  };
+
+  it("pins and expands a linked session that is not on the current page", async () => {
+    apiMocks.getSessionDetail.mockResolvedValue(linkedRow);
+    apiMocks.getSessionMessages.mockResolvedValue({
+      session_id: "sid-linked",
+      messages: [{ role: "user", content: "opened from the chat rail" }],
+    });
+
+    // Empty page list: the pin must stand in for it, not be swallowed by the
+    // "no sessions" empty state.
+    await renderSessionsPage([], { path: "/sessions?session=sid-linked" });
+
+    await waitFor(() => (document.body.textContent ?? "").includes("opened from the chat rail"));
+    expect(apiMocks.getSessionDetail).toHaveBeenCalledWith("sid-linked");
+
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("Session from Chat");
+    expect(text).toContain("Linked from chat");
+    expect(text).not.toContain("No sessions yet");
+  });
+
+  it("reports a stale link instead of rendering an empty list", async () => {
+    apiMocks.getSessionDetail.mockRejectedValue(new Error("not_found"));
+    await renderSessionsPage(
+      [
+        {
+          id: "sid-other",
+          profile: "default",
+          source: "cli",
+          model: null,
+          title: "Other",
+          started_at: 1,
+          ended_at: null,
+          last_active: 1,
+          is_active: false,
+          message_count: 1,
+          tool_call_count: 0,
+          input_tokens: 1,
+          output_tokens: 1,
+          preview: "other",
+        },
+      ],
+      { path: "/sessions?session=sid-gone" },
+    );
+
+    await waitFor(() =>
+      toastCalls.some(([message]) => message.includes("That session no longer exists")),
+    );
+    expect(document.body.textContent).not.toContain("Session from Chat");
+  });
+
+  it("resolves the linked row against the profile the rail was scoped to", async () => {
+    apiMocks.getSessionDetail.mockResolvedValue({ ...linkedRow, profile: "worker" });
+    apiMocks.getSessionMessages.mockResolvedValue({
+      session_id: "sid-linked",
+      messages: [{ role: "user", content: "scoped profile row" }],
+    });
+
+    await renderSessionsPage([], { path: "/sessions?session=sid-linked&profile=worker" });
+
+    await waitFor(() => (document.body.textContent ?? "").includes("scoped profile row"));
+    expect(apiMocks.getSessionDetail).toHaveBeenCalledWith("sid-linked", "worker");
+  });
+});
+
+// Multi-select delete used to answer 409 from the owner (the store could only take
+// a maintenance write) and the page reported the whole batch as failed. The endpoint
+// now fans out over the per-row delete receipt, so a refusal is per row — and the
+// page must keep that row listed instead of dropping it optimistically.
+describe("SessionsPage multi-select delete", () => {
+  const row = (id: string, title: string) => ({
+    id,
+    profile: "default",
+    source: "cli",
+    model: null,
+    title,
+    started_at: 1,
+    ended_at: null,
+    last_active: 1,
+    is_active: false,
+    message_count: 2,
+    tool_call_count: 0,
+    input_tokens: 1,
+    output_tokens: 1,
+    preview: title,
+  });
+
+  it("keeps a row the owner refused and names the reason", async () => {
+    apiMocks.bulkDeleteSessions.mockResolvedValue({
+      ok: false,
+      deleted: 1,
+      skipped_active: [],
+      failed: [{ id: "sid-refused", reason: "storage_unavailable" }],
+    });
+    await renderSessionsPage([row("sid-doomed", "Doomed row"), row("sid-refused", "Refused row")]);
+
+    const boxes = Array.from(document.querySelectorAll('[aria-label="Select session"]'));
+    expect(boxes).toHaveLength(2);
+    await act(async () => {
+      for (const box of boxes) click(box);
+    });
+
+    await act(async () => click(button("Delete 2")));
+    await waitFor(() => Boolean(document.querySelector('[role="alertdialog"]')));
+    const confirm = Array.from(document.querySelectorAll('[role="alertdialog"] button')).find(
+      (b) => b.textContent?.trim() === "Delete",
+    );
+    await act(async () => click(confirm ?? null));
+
+    await waitFor(() => apiMocks.bulkDeleteSessions.mock.calls.length > 0);
+    expect(apiMocks.bulkDeleteSessions).toHaveBeenCalledWith(
+      ["sid-doomed", "sid-refused"],
+      "default",
+    );
+    expect(toastCalls.at(-1)).toEqual([
+      "Failed to delete selected sessions (storage_unavailable)",
+      "error",
+    ]);
+    // The refused row was not deleted, so it must not be optimistically removed.
+    await waitFor(() => (document.body.textContent ?? "").includes("Refused row"));
   });
 });
