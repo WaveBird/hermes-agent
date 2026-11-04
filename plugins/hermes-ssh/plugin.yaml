@@ -8,6 +8,13 @@ description: >-
   未 pin 会话按 idle_ttl 自动回收，总量上限防失控。全程审计日志。
 author: 小T (for 布布)
 kind: standalone
+provides_tools:
+  - ssh_connect
+  - ssh_disconnect
+  - ssh_exec
+  - ssh_status
+python_dependencies:
+  - "paramiko>=3.0,<6"
 
 config_schema:
   tuning:
