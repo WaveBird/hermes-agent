@@ -75,8 +75,13 @@ All probes pass.
    `arguments` (or nested `arguments` layers) back to the entry level before schema
    validation.
 
-Deliberately NOT ported: `plugins/platforms/yuanbao/yuanbao_media.py` COS upload
-patch (Yuanbao unused); `hermes_cli/web_routers/sessions.py` bulk-delete rewrite
+9. `plugins/platforms/yuanbao/` — the Hermes Labs Yuanbao plugin (2.0.1) vendored
+   back into the fork, with the fork's COS upload patch: standard regional endpoint
+   (`{bucket}.cos.{region}.myqcloud.com` instead of the accelerate domain), 100 MB
+   cap (was 50), and 3 retries with backoff on `RemoteProtocolError`/`ConnectError`.
+   Its `core_ships_yuanbao()` staged guard is bypassed for the same reason as Feishu.
+
+Deliberately NOT ported: `hermes_cli/web_routers/sessions.py` bulk-delete rewrite
 (upstream now ships the newer owner-handoff implementation); `web/**` (the `web/`
 tree no longer exists upstream — apps/desktop replaced it); `toolsets.py` /
 `acp_adapter/tools.py` feishu search registration (plugin tool registration covers it).
