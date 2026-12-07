@@ -1549,6 +1549,8 @@ class ExecApprovalPrompt:
     description: str
     smart_denied: bool
     metadata: Optional[dict[str, Any]] = None
+    # Short label for the calling tool (e.g. "SSH·gz") so the prompt can say where it came from.
+    source_tag: Optional[str] = None
     request_id: Optional[str] = None  # the ``approval.gate`` request this card answers (and only that one)
 
     @property
@@ -2730,6 +2732,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
         smart_denied: bool = False, request_id: Optional[str] = None,
+        source_tag: Optional[str] = None,
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``approval.gate.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
@@ -2746,7 +2749,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,
-            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions))
+            smart_denied=smart_denied, request_id=request_id, source_tag=source_tag,
+            text=text, actions=actions))
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render ``prompt`` with the platform's native buttons; the default has none."""

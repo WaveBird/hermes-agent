@@ -57,3 +57,26 @@ Feishu/Lark has left core and lives in the official plugin
 - hermes-ssh import + `register()` → 4 tools
 
 All probes pass.
+
+## Round 2: remaining fork-only core tweaks (also ported)
+
+4. `gateway/stream_consumer.py`: `_uses_streaming_card` — while an adapter renders
+   edits as a CardKit streaming card, never split on overflow and never append the
+   block cursor (a split would kill the live card and start a new one per chunk).
+5. Approval `tool_tag` chain: `approval/gate.py` (`check_all_command_guards(...,
+   tool_tag=...)` → `_ask_human` → gateway payload), `gateway/platforms/base.py`
+   (`ExecApprovalPrompt.source_tag`, `send_exec_approval(source_tag=...)`),
+   `gateway/run_turn_runner.py` (prefixes the description and forwards `source_tag`).
+   This is what lets `hermes-ssh` call `check_all_command_guards(..., tool_tag="SSH·gz")`
+   without a `TypeError`, and shows `[SSH·gz]` in the approval card.
+6. `agent/display.py`: `build_tool_preview` renders ssh tools as `[target] command`.
+7. `tools/mcp/models.py`: `_PARKED_RETRY_INTERVAL` 300 → 5 seconds.
+8. `tools/deferral.py`: `_recover_name_from_arguments` lifts a tool name folded into
+   `arguments` (or nested `arguments` layers) back to the entry level before schema
+   validation.
+
+Deliberately NOT ported: `plugins/platforms/yuanbao/yuanbao_media.py` COS upload
+patch (Yuanbao unused); `hermes_cli/web_routers/sessions.py` bulk-delete rewrite
+(upstream now ships the newer owner-handoff implementation); `web/**` (the `web/`
+tree no longer exists upstream — apps/desktop replaced it); `toolsets.py` /
+`acp_adapter/tools.py` feishu search registration (plugin tool registration covers it).
