@@ -1802,6 +1802,19 @@ def _lazy_attr(obj: Any, name: str, factory: Callable[[], Any]) -> Any:
 _strip_media_directives = _strip_media_tag_directives
 
 
+def _rich_options_marker(text: str, question: str, choices: Optional[list],
+                         clarify_id: str, adapter: Any) -> str:
+    """Prefix a clarify prompt with a zero-width options marker for rich clients (Feishu workbench)."""
+    try:
+        from gateway import rich_markers
+        if rich_markers.enabled() and getattr(adapter, "name", "").lower() == "feishu" and choices:
+            return rich_markers.options_marker(
+                question=question, items=[str(c) for c in choices], clarify_id=clarify_id) + text
+    except Exception:
+        pass
+    return text
+
+
 class BasePlatformAdapter(ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
@@ -2864,6 +2877,7 @@ class BasePlatformAdapter(ABC):
             # Text fallback: let the gateway intercept capture the typed reply.
             from tools.clarify_gateway import mark_awaiting_text
             mark_awaiting_text(clarify_id)
+            text = _rich_options_marker(text, question, choices, clarify_id, self)
         else:
             text = t("gateway.clarify.question", question=question)
         return await self.send(chat_id=chat_id, content=text, metadata=metadata)

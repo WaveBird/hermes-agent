@@ -202,7 +202,8 @@ class GatewayTurnProgressMixin:
         if ctx.progress_mode == "new" and tool_name == ctx.last_tool[0]:
             return
         ctx.last_tool[0] = tool_name
-        msg = self._progress_build_message(tool_name, preview, args)
+        msg = self._progress_build_message(tool_name, preview, args,
+                                           call_id=str(kwargs.get("tool_call_id") or ""))
         if msg is not None:
             self._progress_emit(msg)
 
@@ -260,10 +261,13 @@ class GatewayTurnProgressMixin:
 
     @staticmethod
     def _preview_cap() -> int:
-        """tool_preview_length (default 40): the one-line preview budget for "all"/"new" modes."""
+        """tool_preview_length: the one-line preview budget for "all"/"new" modes.
+
+        ``0`` follows the documented "no limit" semantics (config_defaults: "0 = no limit");
+        a platform tier that wants the old 40-char chrome sets 40 explicitly.
+        """
         from agent.display import get_tool_preview_max_len
-        pl = get_tool_preview_max_len()
-        return pl if pl > 0 else 40
+        return int(get_tool_preview_max_len())
 
     def _progress_terminal_blocks(self, adapter, tool_name, args, emoji):
         """(full, short) fenced blocks for a terminal command on markdown platforms, else (None, None).
@@ -282,13 +286,15 @@ class GatewayTurnProgressMixin:
         cap = self._preview_cap()
         lines = cmd_full.splitlines()
         cmd_short = lines[0] if lines else cmd_full
-        if len(cmd_short) > cap:
+        if cap > 0 and len(cmd_short) > cap:
             cmd_short = cmd_short[:cap - 3] + "..."
+        elif cap <= 0:
+            cmd_short = cmd_full
         elif len(lines) > 1:
             cmd_short += " ..."
         return f"{header}```\n{cmd_full}\n```", f"{header}```\n{cmd_short}\n```"
 
-    def _progress_build_message(self, tool_name, preview, args) -> Optional[str]:
+    def _progress_build_message(self, tool_name, preview, args, call_id: str = "") -> Optional[str]:
         """Render the progress line. Verbose mode queues directly (no dedup) and returns None."""
         ctx = self._ctx
         from agent.display import get_tool_emoji
@@ -297,6 +303,18 @@ class GatewayTurnProgressMixin:
             adapter = self._runner._delivery_adapter_for(ctx.source)
         except Exception:
             adapter = None
+        marker = ""
+        try:
+            from gateway import rich_markers
+            if rich_markers.enabled() and getattr(adapter, "name", "").lower() == "feishu":
+                from agent.display import build_tool_preview
+                marker = rich_markers.tool_marker(
+                    call_id=call_id, name=tool_name, emoji=emoji,
+                    preview=build_tool_preview(tool_name, args or {}, max_len=4000) or "",
+                    args=args or {},
+                )
+        except Exception:
+            marker = ""
         code_full, code_short = self._progress_terminal_blocks(adapter, tool_name, args, emoji)
         verbose = ctx.progress_mode == "verbose"
         code = code_full if verbose else code_short
@@ -312,21 +330,22 @@ class GatewayTurnProgressMixin:
             elif code is None:
                 code = (t("gateway.progress.tool_preview", emoji=emoji, tool=tool_name, preview=preview) if preview
                         else t("gateway.progress.tool_pending", emoji=emoji, tool=tool_name))
-            ctx.progress_queue.put(code)
+            ctx.progress_queue.put(f"{marker}{code}" if marker else code)
             return None
         if code is not None:
-            return code
+            return f"{marker}{code}" if marker else code
         if not preview:
-            return t("gateway.progress.tool_pending", emoji=emoji, tool=tool_name)
+            return f"{marker}{t('gateway.progress.tool_pending', emoji=emoji, tool=tool_name)}" if marker else t("gateway.progress.tool_pending", emoji=emoji, tool=tool_name)
         from agent.display import get_tool_verb, prepare_tool_preview, tool_verb_connector, verb_drops_preview
         prepared = prepare_tool_preview(tool_name, args, fallback=preview, max_len=self._preview_cap())
         preview = adapter.format_tool_preview(prepared) if adapter is not None else prepared.text
         # Friendly labels: human-phrased line for built-in tools ("🔍 Searching the web for ...")
         # by prefixing the verb onto the computed preview, so the command/url/query is kept.
         verb = get_tool_verb(tool_name)
-        if not verb:
-            return t("gateway.progress.tool_preview", emoji=emoji, tool=tool_name, preview=preview)
-        return f"{emoji} {verb}" if verb_drops_preview(tool_name) else f"{emoji} {verb}{tool_verb_connector(tool_name)}{preview}"
+        line = (t("gateway.progress.tool_preview", emoji=emoji, tool=tool_name, preview=preview)
+                if not verb else
+                (f"{emoji} {verb}" if verb_drops_preview(tool_name) else f"{emoji} {verb}{tool_verb_connector(tool_name)}{preview}"))
+        return f"{marker}{line}" if marker else line
 
     def _progress_emit(self, msg: str) -> None:
         """Dedup consecutive identical lines (execute_code boilerplate), then route to the native
