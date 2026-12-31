@@ -3245,6 +3245,7 @@ _PAYMENT_KEYWORDS = _BILLING_PATTERNS + (
     "isn't available on the free tier", "key limit exceeded", "budget limit",
     "requires a subscription", "upgrade for access", "upgrade for higher limits",
     "reached your session usage limit", "quota exceeded", "quota_exceeded",
+    "budget_exceeded", "budget has been exceeded", "budget exceeded",
     "too many tokens per day", "daily limit", "tokens per day", "daily quota", "resource exhausted",
     "resource_exhausted", "resource-exhausted", "resourceexhausted",
     "weekly usage limit", "weekly limit",
@@ -3252,10 +3253,10 @@ _PAYMENT_KEYWORDS = _BILLING_PATTERNS + (
 
 
 def _is_payment_error(exc: Exception) -> bool:
-    """Payment/credit/quota exhaustion: HTTP 402, or a billing/quota body on 403/404/429/no-status."""
+    """Payment/credit/quota exhaustion: HTTP 402, or a billing/quota body on 403/404/422/429/no-status."""
     status = getattr(exc, "status_code", None)
     return status == 402 or (
-        status in {403, 404, 429, None} and _contains_any(str(exc).lower(), _PAYMENT_KEYWORDS)
+        status in {403, 404, 422, 429, None} and _contains_any(str(exc).lower(), _PAYMENT_KEYWORDS)
     )
 
 

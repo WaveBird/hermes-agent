@@ -1391,6 +1391,20 @@ class TestIsPaymentError:
         exc.status_code = 404
         assert _is_payment_error(exc) is False
 
+    def test_422_budget_exceeded_is_payment(self):
+        """BYD gateway reports per-key budget exhaustion as HTTP 422 with type=budget_exceeded."""
+        exc = Exception(
+            "Error code: 422 - {'error': {'message': 'Budget has been exceeded! Key=user (sk-...uWHQ) "
+            "'Current cost': 400.15, 'Max budget': 400.03', 'type': 'budget_exceeded', 'code': '422'}}"
+        )
+        exc.status_code = 422
+        assert _is_payment_error(exc) is True
+
+    def test_422_generic_validation_error_is_not_payment(self):
+        exc = Exception("Error code: 422 - invalid field 'messages'")
+        exc.status_code = 422
+        assert _is_payment_error(exc) is False
+
 
 
 
